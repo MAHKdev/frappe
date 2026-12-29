@@ -31,6 +31,7 @@ export class SessionStream {
 		this.closed = false;
 		this.subscribed = false;
 		this.unsubscribeOnAck = false;
+		this.retryJoin = false;
 		this.streamId = null;
 		this.revision = 0;
 		this.synced = new Set();
@@ -44,7 +45,10 @@ export class SessionStream {
 				if (notice?.session === this.session) this.push({ kind: "resync" });
 			},
 			connect: () => {
-				if (this.subscribed) this.push({ kind: "reconnect" });
+				// a pending retry joins on connect too — the first subscribe
+				// can race a still-connecting socket; previously only joined rooms
+				// earned a resubscribe
+				if (this.subscribed || this.retryJoin) this.push({ kind: "reconnect" });
 			},
 			// the relay dropped this room on an access check: join again, as after a reconnect
 			"flow:resubscribe": (notice) => {
@@ -81,6 +85,23 @@ export class SessionStream {
 		return new Promise((resolve) => (this.waiting = resolve));
 	}
 
+	// Joins the relay room, retrying on the socket’s next connect when a join
+	// is refused or times out — without it a failed first subscribe killed
+	// the stream for good, since `connect` only resubscribed joined rooms
+	async join() {
+		for (;;) {
+			if (this.closed) return false;
+			if (await this.subscribe()) {
+				this.retryJoin = false;
+				return true;
+			}
+			this.retryJoin = true;
+			const item = await this.next();
+			if (item === null) return false;
+			if (item.kind !== "reconnect") this.queue.unshift(item);
+		}
+	}
+
 	// resolves once the relay has joined the Redis channel, or false when refused
 	subscribe() {
 		return new Promise((resolve) => {
@@ -100,7 +121,7 @@ export class SessionStream {
 		try {
 			for (const [name, listener] of Object.entries(this.listeners))
 				this.socket.on(name, listener);
-			if (!(await this.subscribe())) throw refused();
+			if (!(await this.join())) return;
 			yield* this.resnapshot();
 			while (!this.closed) {
 				const item = await this.next();
@@ -110,7 +131,7 @@ export class SessionStream {
 					continue;
 				}
 				if (item.kind === "reconnect") {
-					if (!(await this.subscribe())) throw refused();
+					if (!(await this.join())) return;
 					yield* this.resnapshot();
 					continue;
 				}
