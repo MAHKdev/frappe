@@ -408,41 +408,64 @@ async def _auto_compact(
 		return
 
 
+_TRANSIENT_RETRIES = 2
+
+
 async def _model_turn(
 	model: Model, request: ModelRequest, inputs: LoopInputs, context: _ContextTracker
 ) -> AsyncIterator[AnyEvent]:
 	"""One model turn. The first context overflow in a run compacts once and retries;
 	every other failure propagates untouched."""
 	terminal_seen = False
-	try:
-		async for event in iterate_with_cancellation(model.run(request), inputs.abort):
-			terminal_seen = terminal_seen or isinstance(event, AssistantMessage)
-			yield event
-		return
-	except ProviderError as error:
-		if not (
-			inputs.config.auto_compact
-			and error.kind == "context_overflow"
-			and not terminal_seen
-			and not context.overflow_used
-		):
-			raise
-		context.overflow_used = True
-		plan = _plan_compaction_preserving_recent_messages(
-			inputs,
-			model,
-			system_prompt=request.system_prompt,
-			tools=request.tools,
-		)
-		if plan is None:
-			raise
+	transient_attempt = 0
+	while True:
 		try:
-			async for event in _compact_once(model, inputs, plan, "overflow", context):
+			async for event in iterate_with_cancellation(model.run(request), inputs.abort):
+				terminal_seen = terminal_seen or isinstance(event, AssistantMessage)
 				yield event
-		except ModelCancelled:
-			raise
-		except Exception:
-			raise error from None
+			return
+		except ProviderError as error:
+			# transient failures (timeout, transport, rate limit) retry with
+			# backoff before the run dies — a provider stall otherwise
+			# surfaces as a dead run the user has to resend manually
+			if error.retryable and not terminal_seen and transient_attempt < _TRANSIENT_RETRIES:
+				transient_attempt += 1
+				delay = min(2.0 * transient_attempt, 8.0)
+				yield Retry(
+					status="started",
+					attempt=transient_attempt + 1,
+					max_attempts=_TRANSIENT_RETRIES + 1,
+					delay_seconds=delay,
+					kind=error.kind,
+				)
+				await asyncio.sleep(delay)
+				continue
+			if error.retryable and transient_attempt:
+				yield Retry(status="exhausted", attempt=transient_attempt + 1, kind=error.kind)
+			if not (
+				inputs.config.auto_compact
+				and error.kind == "context_overflow"
+				and not terminal_seen
+				and not context.overflow_used
+			):
+				raise
+			context.overflow_used = True
+			plan = _plan_compaction_preserving_recent_messages(
+				inputs,
+				model,
+				system_prompt=request.system_prompt,
+				tools=request.tools,
+			)
+			if plan is None:
+				raise
+			try:
+				async for event in _compact_once(model, inputs, plan, "overflow", context):
+					yield event
+			except ModelCancelled:
+				raise
+			except Exception:
+				raise error from None
+			break
 	# The failed request may already have streamed deltas. This is the existing UI
 	# boundary that tells consumers to discard them before rendering the retry.
 	yield Retry(status="started", attempt=2, max_attempts=2, kind="context_overflow")
