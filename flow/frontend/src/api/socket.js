@@ -7,7 +7,8 @@ const ASK_AGAIN_AFTER = 3000;
 export function connectSocket({ site_name, socketio_port }) {
 	const { protocol, hostname, port } = window.location;
 	const site = site_name || hostname;
-	const origin = port ? `${protocol}//${hostname}:${socketio_port}` : `${protocol}//${hostname}`;
+	const target = window.dev_server ? socketio_port || port : port;
+	const origin = target ? `${protocol}//${hostname}:${target}` : `${protocol}//${hostname}`;
 	return askingAgain(io(`${origin}/${site}`, { withCredentials: true }));
 }
 
