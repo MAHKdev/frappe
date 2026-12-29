@@ -358,8 +358,19 @@ def _redis_url() -> str | None:
 
 def _is_daemon(pid: int) -> bool:
 	"""A stale pid file must never signal a reused pid: only our own daemon counts."""
-	result = subprocess.run(["ps", "-p", str(pid), "-o", "args="], capture_output=True, text=True)
-	return str(_flow_bin()) in result.stdout
+	bin = str(_flow_bin())
+	try:
+		with open(f"/proc/{pid}/cmdline", "rb") as f:
+			return bin in f.read().decode(errors="replace")
+	except OSError:
+		pass  # no /proc (non-Linux, hidepid) — fall back to ps
+	try:
+		result = subprocess.run(
+			["ps", "-p", str(pid), "-o", "args="], capture_output=True, text=True
+		)
+	except OSError:
+		return False  # slim image without procps: cannot confirm — treat as dead
+	return bin in result.stdout
 
 
 def _alive(pid: int) -> bool:
